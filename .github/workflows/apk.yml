@@ -1,0 +1,325 @@
+# Compila la app "Fotos a JPG" como APK de Android en la nube de GitHub.
+# Todo el codigo de la app va incluido en el paso "Escribir el codigo de la app".
+name: Compilar APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Escribir el codigo de la app
+        run: |
+          mkdir -p app
+          cat > app/pyproject.toml <<'EOF_APP'
+          [project]
+          name = "imagenes-jpg-zip"
+          version = "1.0.0"
+          description = "Convierte imagenes a JPG, las numera (1.jpg, 2.jpg...) y las guarda en un ZIP"
+          requires-python = ">=3.10"
+          dependencies = [
+            "flet>=1.0,<2",
+            "pillow",
+          ]
+
+          [tool.flet]
+          org = "com.ejemplo"
+          product = "Fotos a JPG"
+          EOF_APP
+          cat > app/convertidor.py <<'EOF_APP'
+          """Lógica de la app (sin interfaz): ordenar, convertir a JPG, numerar y crear el ZIP."""
+          import io
+          import os
+          import zipfile
+
+          from PIL import Image, ImageOps
+
+          EXTENSIONES = ["jpg", "jpeg", "png", "webp", "gif"]
+          CALIDAD_JPG = 95
+
+          ORDEN_SUBIDA = "subida"        # el orden en que las agregaste
+          VIEJO_A_NUEVO = "viejo"        # la más antigua primero
+          NUEVO_A_VIEJO = "nuevo"        # la más reciente primero
+
+
+          def fecha(ruta):
+              """Fecha del archivo (cuándo se descargó o guardó). 0 si no se puede leer."""
+              try:
+                  return os.path.getmtime(ruta)
+              except OSError:
+                  return 0.0
+
+
+          def ordenar(rutas, criterio):
+              if criterio == VIEJO_A_NUEVO:
+                  return sorted(rutas, key=fecha)
+              if criterio == NUEVO_A_VIEJO:
+                  return sorted(rutas, key=fecha, reverse=True)
+              return list(rutas)
+
+
+          def a_jpg(ruta):
+              """Devuelve los bytes de la imagen en JPG. Si ya es JPG, la devuelve sin tocar."""
+              with Image.open(ruta) as original:
+                  if original.format == "JPEG":
+                      with open(ruta, "rb") as f:
+                          return f.read()
+                  # GIF animado: se usa el primer cuadro. Transparencias: fondo blanco.
+                  imagen = ImageOps.exif_transpose(original).convert("RGBA")
+              fondo = Image.new("RGB", imagen.size, (255, 255, 255))
+              fondo.paste(imagen, mask=imagen.getchannel("A"))
+              salida = io.BytesIO()
+              fondo.save(salida, "JPEG", quality=CALIDAD_JPG)
+              return salida.getvalue()
+
+
+          def crear_zip(rutas, criterio):
+              """Ordena, convierte y numera (1.jpg, 2.jpg, ...). Devuelve los bytes del ZIP."""
+              memoria = io.BytesIO()
+              with zipfile.ZipFile(memoria, "w", zipfile.ZIP_STORED) as z:
+                  for n, ruta in enumerate(ordenar(rutas, criterio), start=1):
+                      try:
+                          z.writestr(f"{n}.jpg", a_jpg(ruta))
+                      except Exception as error:
+                          raise ValueError(
+                              f"No pude convertir «{os.path.basename(ruta)}»: {error}"
+                          ) from error
+              return memoria.getvalue()
+
+
+          def limpiar_nombre(texto):
+              """Nombre del ZIP sin símbolos prohibidos y sin '.zip' al final."""
+              nombre = "".join(c for c in (texto or "").strip() if c not in '\\/:*?"<>|')
+              if nombre.lower().endswith(".zip"):
+                  nombre = nombre[:-4]
+              return nombre or "1"
+
+
+          def siguiente_nombre(nombre):
+              """1 -> 2, 2 -> 3... Si el nombre no es un número, se deja igual."""
+              return str(int(nombre) + 1) if nombre.isdigit() else nombre
+          EOF_APP
+          cat > app/main.py <<'EOF_APP'
+          """App móvil: convierte imágenes a JPG, las numera (1.jpg, 2.jpg...) y las guarda en un ZIP."""
+          import asyncio
+          import os
+          from datetime import datetime
+
+          import flet as ft
+
+          import convertidor as cv
+
+          ORDENES = [
+              (cv.ORDEN_SUBIDA, "Como las agregué (puedo moverlas)"),
+              (cv.VIEJO_A_NUEVO, "De la más antigua a la más reciente"),
+              (cv.NUEVO_A_VIEJO, "De la más reciente a la más antigua"),
+          ]
+
+
+          def fecha_texto(ruta):
+              f = cv.fecha(ruta)
+              return datetime.fromtimestamp(f).strftime("%d/%m/%Y %H:%M") if f else "sin fecha"
+
+
+          def main(page: ft.Page):
+              page.title = "Imágenes a JPG"
+              page.theme = ft.Theme(color_scheme_seed=ft.Colors.TEAL)
+
+              rutas = []                                  # en el orden en que se agregaron
+              ajustes = {"orden": cv.ORDEN_SUBIDA}
+              selector = ft.FilePicker()
+              page.services.append(selector)
+
+              titulo_lista = ft.Text(weight=ft.FontWeight.BOLD)
+              lista = ft.ListView(expand=True, spacing=2)
+              nombre_zip = ft.TextField(label="Nombre del ZIP (1, 2, 3...)", value="1")
+              espera = ft.ProgressRing(visible=False, width=20, height=20)
+              estado = ft.Text()
+
+              def mover(i, paso):
+                  j = i + paso
+                  if 0 <= j < len(rutas):
+                      rutas[i], rutas[j] = rutas[j], rutas[i]
+                      pintar()
+
+              def quitar(ruta):
+                  rutas.remove(ruta)
+                  pintar()
+
+              def pintar():
+                  manual = ajustes["orden"] == cv.ORDEN_SUBIDA
+                  titulo_lista.value = f"Tus imágenes ({len(rutas)})"
+                  lista.controls.clear()
+                  if not rutas:
+                      lista.controls.append(
+                          ft.Text("Todavía no hay imágenes. Toca «Agregar imágenes» para empezar.")
+                      )
+                  for n, ruta in enumerate(cv.ordenar(rutas, ajustes["orden"]), start=1):
+                      flechas = []
+                      if manual:  # solo se pueden mover a mano en el orden "como las agregué"
+                          flechas = [
+                              ft.IconButton(
+                                  icon=ft.Icons.ARROW_UPWARD,
+                                  tooltip="Subir",
+                                  on_click=lambda e, i=n - 1: mover(i, -1),
+                              ),
+                              ft.IconButton(
+                                  icon=ft.Icons.ARROW_DOWNWARD,
+                                  tooltip="Bajar",
+                                  on_click=lambda e, i=n - 1: mover(i, 1),
+                              ),
+                          ]
+                      lista.controls.append(
+                          ft.Row(
+                              vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                              controls=[
+                                  ft.Text(f"{n}.jpg", weight=ft.FontWeight.BOLD, width=64),
+                                  ft.Column(
+                                      expand=True,
+                                      spacing=0,
+                                      controls=[
+                                          ft.Text(
+                                              os.path.basename(ruta),
+                                              max_lines=1,
+                                              overflow=ft.TextOverflow.ELLIPSIS,
+                                          ),
+                                          ft.Text(fecha_texto(ruta), size=12, color=ft.Colors.OUTLINE),
+                                      ],
+                                  ),
+                                  *flechas,
+                                  ft.IconButton(
+                                      icon=ft.Icons.CLOSE,
+                                      tooltip="Quitar",
+                                      on_click=lambda e, r=ruta: quitar(r),
+                                  ),
+                              ],
+                          )
+                      )
+                  page.update()
+
+              def cambiar_orden(e):
+                  ajustes["orden"] = e.control.value
+                  pintar()
+
+              async def agregar(e):
+                  elegidos = await selector.pick_files(
+                      dialog_title="Elige las imágenes",
+                      allow_multiple=True,
+                      file_type=ft.FilePickerFileType.CUSTOM,
+                      allowed_extensions=cv.EXTENSIONES,
+                  )
+                  for f in elegidos or []:
+                      if f.path:
+                          rutas.append(f.path)
+                  estado.value = ""
+                  pintar()
+
+              async def crear(e):
+                  if not rutas:
+                      estado.value = "Agrega al menos una imagen."
+                      page.update()
+                      return
+                  nombre = cv.limpiar_nombre(nombre_zip.value)
+                  boton_crear.disabled = True
+                  espera.visible = True
+                  estado.value = "Convirtiendo imágenes…"
+                  page.update()
+                  try:
+                      datos = await asyncio.to_thread(cv.crear_zip, list(rutas), ajustes["orden"])
+                      estado.value = "Elige dónde guardar el ZIP…"
+                      page.update()
+                      destino = await selector.save_file(
+                          dialog_title="Guardar ZIP",
+                          file_name=f"{nombre}.zip",
+                          file_type=ft.FilePickerFileType.CUSTOM,
+                          allowed_extensions=["zip"],
+                          src_bytes=datos,
+                      )
+                      if destino:
+                          estado.value = f"Listo: {len(rutas)} imágenes guardadas en {nombre}.zip"
+                          nombre_zip.value = cv.siguiente_nombre(nombre)  # 1 -> 2 para el próximo
+                      else:
+                          estado.value = "Guardado cancelado o sin confirmar: revisa la carpeta elegida."
+                  except Exception as error:
+                      estado.value = str(error)
+                  finally:
+                      boton_crear.disabled = False
+                      espera.visible = False
+                      page.update()
+
+              boton_crear = ft.Button(
+                  content="Convertir y crear ZIP", icon=ft.Icons.ARCHIVE, on_click=crear
+              )
+
+              page.add(
+                  ft.SafeArea(
+                      expand=True,
+                      content=ft.Column(
+                          expand=True,
+                          controls=[
+                              ft.Button(
+                                  content="Agregar imágenes",
+                                  icon=ft.Icons.ADD_PHOTO_ALTERNATE,
+                                  on_click=agregar,
+                              ),
+                              ft.Text("Numerar (1.jpg, 2.jpg…) en este orden:", weight=ft.FontWeight.BOLD),
+                              ft.RadioGroup(
+                                  value=ajustes["orden"],
+                                  on_change=cambiar_orden,
+                                  content=ft.Column(
+                                      spacing=0,
+                                      controls=[ft.Radio(value=v, label=t) for v, t in ORDENES],
+                                  ),
+                              ),
+                              titulo_lista,
+                              lista,
+                              nombre_zip,
+                              ft.Row([boton_crear, espera]),
+                              estado,
+                          ],
+                      ),
+                  )
+              )
+              pintar()
+
+
+          if __name__ == "__main__":
+              ft.run(main)
+          EOF_APP
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Instalar Flet
+        run: pip install "flet-cli>=1.0,<2"
+
+      - name: Compilar el APK
+        working-directory: app
+        env:
+          FLET_CLI_NO_RICH_OUTPUT: "1"
+          PYTHONUTF8: "1"
+        run: flet build apk --yes -v
+
+      - name: Publicar el APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -R app/build/apk
+          gh release create "apk-${{ github.run_number }}-${{ github.run_attempt }}" app/build/apk/*.apk \
+            --title "APK ${{ github.run_number }}" \
+            --notes "Descarga el archivo .apk en tu telefono Android y abrelo para instalarlo."
