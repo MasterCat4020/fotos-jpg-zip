@@ -1,5 +1,9 @@
-# Compila la app "Fotos a JPG" como APK de Android en la nube de GitHub.
-# Todo el codigo de la app va incluido en el paso "Escribir el codigo de la app".
+# Compila la app "TestigosDeAdo" como APK de Android en la nube de GitHub.
+# Todo el codigo de la app y la llave de firma van incluidos en este archivo.
+# La llave de firma hace que Android reconozca cada version como la misma app
+# (se instala encima de la anterior sin desinstalar y se conservan los ajustes).
+# Las imagenes de marca (icono, encabezado, ilustracion) se crean a partir del banner:
+# basta con subir la imagen del banner a la raiz del repositorio.
 name: Compilar APK
 
 on:
@@ -23,8 +27,8 @@ jobs:
           cat > app/pyproject.toml <<'EOF_APP'
           [project]
           name = "imagenes-jpg-zip"
-          version = "1.0.0"
-          description = "Convierte imagenes a JPG, las numera (1.jpg, 2.jpg...) y las guarda en un ZIP"
+          version = "1.4.0"
+          description = "Convierte paginas de manga a JPG, las numera y las guarda o comparte en un ZIP"
           requires-python = ">=3.10"
           dependencies = [
             "flet>=1.0,<2",
@@ -33,22 +37,48 @@ jobs:
 
           [tool.flet]
           org = "com.ejemplo"
-          product = "Fotos a JPG"
+          product = "TestigosDeAdo"
+          company = "TestigosDeAdo"
+
+          [tool.flet.splash]
+          color = "#0B0522"
+          dark_color = "#0B0522"
+
+          [tool.flet.android]
+          adaptive_icon_background = "#0B0522"
           EOF_APP
           cat > app/convertidor.py <<'EOF_APP'
           """Lógica de la app (sin interfaz): ordenar, convertir a JPG, numerar y crear el ZIP."""
           import io
+          import json
           import os
+          import re
+          import tempfile
           import zipfile
 
           from PIL import Image, ImageOps
 
           EXTENSIONES = ["jpg", "jpeg", "png", "webp", "gif"]
           CALIDAD_JPG = 95
+          REMUESTREO = getattr(Image, "Resampling", Image).LANCZOS
 
           ORDEN_SUBIDA = "subida"        # el orden en que las agregaste
           VIEJO_A_NUEVO = "viejo"        # la más antigua primero
           NUEVO_A_VIEJO = "nuevo"        # la más reciente primero
+          POR_NOMBRE = "nombre"          # por nombre del archivo: 1, 2, 10 (y no 1, 10, 2)
+          ORDENES_VALIDOS = {ORDEN_SUBIDA, VIEJO_A_NUEVO, NUEVO_A_VIEJO, POR_NOMBRE}
+
+          # «original»: los JPG no se tocan y el resto se convierte con calidad 95.
+          # Las otras dos vuelven a comprimir TODAS las imágenes (también los JPG) para que el ZIP pese menos.
+          PERFILES = {
+              "original": {"calidad": CALIDAD_JPG, "ancho": None, "recomprimir": False},
+              "equilibrada": {"calidad": 85, "ancho": 1600, "recomprimir": True},
+              "ligera": {"calidad": 75, "ancho": 1200, "recomprimir": True},
+          }
+
+          AJUSTES_INICIALES = {
+              "zip": "1", "orden": ORDEN_SUBIDA, "vaciar": False, "ceros": False, "calidad": "original",
+          }
 
 
           def fecha(ruta):
@@ -59,41 +89,135 @@ jobs:
                   return 0.0
 
 
+          def clave_natural(ruta):
+              """Para ordenar por nombre como lo haría una persona: 2 antes que 10, 001 antes que 010."""
+              nombre = os.path.splitext(os.path.basename(ruta))[0].casefold()
+              partes = re.split(r"(\d+)", nombre)       # texto, número, texto, número...
+              return [int(p) if i % 2 else p for i, p in enumerate(partes)]
+
+
           def ordenar(rutas, criterio):
               if criterio == VIEJO_A_NUEVO:
                   return sorted(rutas, key=fecha)
               if criterio == NUEVO_A_VIEJO:
                   return sorted(rutas, key=fecha, reverse=True)
+              if criterio == POR_NOMBRE:
+                  return sorted(rutas, key=clave_natural)
               return list(rutas)
 
 
-          def a_jpg(ruta):
-              """Devuelve los bytes de la imagen en JPG. Si ya es JPG, la devuelve sin tocar."""
+          def nombre_imagen(n, total, ceros=False):
+              """1.jpg, 2.jpg... o, con ceros, 001.jpg, 002.jpg... (3 cifras como mínimo)."""
+              if ceros:
+                  return f"{n:0{max(3, len(str(total)))}d}.jpg"
+              return f"{n}.jpg"
+
+
+          def a_jpg(ruta, perfil=None):
+              """Bytes de la imagen en JPG. Con el perfil «original», un JPG se devuelve sin tocar."""
+              perfil = perfil or PERFILES["original"]
               with Image.open(ruta) as original:
-                  if original.format == "JPEG":
+                  es_jpg = original.format == "JPEG"
+                  if es_jpg and not perfil["recomprimir"]:
                       with open(ruta, "rb") as f:
                           return f.read()
-                  # GIF animado: se usa el primer cuadro. Transparencias: fondo blanco.
-                  imagen = ImageOps.exif_transpose(original).convert("RGBA")
-              fondo = Image.new("RGB", imagen.size, (255, 255, 255))
-              fondo.paste(imagen, mask=imagen.getchannel("A"))
+                  girada = ImageOps.exif_transpose(original)
+                  if es_jpg:                                   # JPG que se vuelve a comprimir
+                      imagen = girada.convert("RGB") if girada.mode not in ("RGB", "L") else girada.copy()
+                  else:                                        # PNG/WebP/GIF (GIF animado: primer cuadro)
+                      rgba = girada.convert("RGBA")            # transparencias: fondo blanco
+                      imagen = Image.new("RGB", rgba.size, (255, 255, 255))
+                      imagen.paste(rgba, mask=rgba.getchannel("A"))
+              redimensionada = False
+              if perfil["ancho"] and imagen.width > perfil["ancho"]:
+                  alto = max(1, round(imagen.height * perfil["ancho"] / imagen.width))
+                  imagen = imagen.resize((perfil["ancho"], alto), REMUESTREO)
+                  redimensionada = True
               salida = io.BytesIO()
-              fondo.save(salida, "JPEG", quality=CALIDAD_JPG)
-              return salida.getvalue()
+              imagen.save(salida, "JPEG", quality=perfil["calidad"], optimize=perfil["recomprimir"])
+              datos = salida.getvalue()
+              if es_jpg and not redimensionada and len(datos) >= os.path.getsize(ruta):
+                  with open(ruta, "rb") as f:                  # nunca hacer más pesado un JPG
+                      return f.read()
+              return datos
 
 
-          def crear_zip(rutas, criterio):
-              """Ordena, convierte y numera (1.jpg, 2.jpg, ...). Devuelve los bytes del ZIP."""
+          def crear_zip(rutas, criterio, opciones=None, avanzar=None):
+              """Ordena, convierte y numera. Devuelve los bytes del ZIP.
+
+              opciones: {"calidad": "original"|"equilibrada"|"ligera", "ceros": True|False}
+              avanzar(n, total): se llama después de cada imagen (para mostrar el progreso).
+              """
+              opciones = opciones or {}
+              perfil = PERFILES.get(opciones.get("calidad"), PERFILES["original"])
+              ceros = bool(opciones.get("ceros"))
+              ordenadas = ordenar(rutas, criterio)
+              total = len(ordenadas)
               memoria = io.BytesIO()
               with zipfile.ZipFile(memoria, "w", zipfile.ZIP_STORED) as z:
-                  for n, ruta in enumerate(ordenar(rutas, criterio), start=1):
+                  for n, ruta in enumerate(ordenadas, start=1):
                       try:
-                          z.writestr(f"{n}.jpg", a_jpg(ruta))
+                          z.writestr(nombre_imagen(n, total, ceros), a_jpg(ruta, perfil))
                       except Exception as error:
                           raise ValueError(
                               f"No pude convertir «{os.path.basename(ruta)}»: {error}"
                           ) from error
+                      if avanzar:
+                          avanzar(n, total)
               return memoria.getvalue()
+
+
+          def clave_miniatura(ruta):
+              """Identifica un archivo (ruta, fecha y tamaño) para no confundir dos con el mismo nombre."""
+              try:
+                  info = os.stat(ruta)
+                  return (ruta, info.st_mtime_ns, info.st_size)
+              except OSError:
+                  return (ruta, 0, 0)
+
+
+          def miniatura(ruta, ancho=96, alto=128):
+              """Miniatura en JPG (bytes), ancho x alto, con la imagen centrada sobre gris claro."""
+              with Image.open(ruta) as original:
+                  base = original.convert("RGBA") if original.mode in ("P", "1", "PA") else original
+                  base.thumbnail((alto, alto), REMUESTREO)     # reduce pronto: rápido y poca memoria
+                  rgba = ImageOps.exif_transpose(base).convert("RGBA")
+              rgba.thumbnail((ancho, alto), REMUESTREO)
+              pagina = Image.new("RGB", rgba.size, (255, 255, 255))
+              pagina.paste(rgba, mask=rgba.getchannel("A"))
+              lienzo = Image.new("RGB", (ancho, alto), (235, 235, 235))
+              lienzo.paste(pagina, ((ancho - pagina.width) // 2, (alto - pagina.height) // 2))
+              salida = io.BytesIO()
+              lienzo.save(salida, "JPEG", quality=60)
+              return salida.getvalue()
+
+
+          def crear_miniaturas(pares):
+              """pares: [(clave, ruta)]. Devuelve {clave: bytes}; si una falla, bytes vacíos (se verá un ícono)."""
+              resultado = {}
+              for clave, ruta in pares:
+                  try:
+                      resultado[clave] = miniatura(ruta)
+                  except Exception:
+                      resultado[clave] = b""
+              return resultado
+
+
+          def escribir_zip_temporal(datos, nombre):
+              """Guarda el ZIP en la carpeta temporal de la app (para compartirlo). Borra los ZIP anteriores."""
+              base = os.environ.get("FLET_APP_STORAGE_TEMP") or tempfile.gettempdir()
+              carpeta = os.path.join(base, "zips")
+              os.makedirs(carpeta, exist_ok=True)
+              for viejo in os.listdir(carpeta):
+                  if viejo.lower().endswith(".zip"):
+                      try:
+                          os.remove(os.path.join(carpeta, viejo))
+                      except OSError:
+                          pass
+              ruta = os.path.join(carpeta, nombre)
+              with open(ruta, "wb") as f:
+                  f.write(datos)
+              return ruta
 
 
           def limpiar_nombre(texto):
@@ -107,9 +231,50 @@ jobs:
           def siguiente_nombre(nombre):
               """1 -> 2, 2 -> 3... Si el nombre no es un número, se deja igual."""
               return str(int(nombre) + 1) if nombre.isdigit() else nombre
+
+
+          def _ruta_ajustes():
+              carpeta = os.environ.get("FLET_APP_STORAGE_DATA")      # carpeta privada y permanente de la app
+              return os.path.join(carpeta, "ajustes.json") if carpeta else None
+
+
+          def cargar_ajustes():
+              """Lo que la app recordó de la vez anterior (o los valores iniciales si no hay nada)."""
+              ajustes = dict(AJUSTES_INICIALES)
+              ruta = _ruta_ajustes()
+              try:
+                  if ruta and os.path.exists(ruta):
+                      with open(ruta, encoding="utf-8") as f:
+                          guardado = json.load(f)
+                      if isinstance(guardado, dict):
+                          ajustes["zip"] = limpiar_nombre(str(guardado.get("zip", "1")))
+                          if guardado.get("orden") in ORDENES_VALIDOS:
+                              ajustes["orden"] = guardado["orden"]
+                          if guardado.get("calidad") in PERFILES:
+                              ajustes["calidad"] = guardado["calidad"]
+                          ajustes["vaciar"] = guardado.get("vaciar") is True
+                          ajustes["ceros"] = guardado.get("ceros") is True
+              except (OSError, ValueError, TypeError):
+                  pass          # archivo dañado o ilegible: se usan los valores iniciales
+              return ajustes
+
+
+          def guardar_ajustes(ajustes):
+              """Guarda número de ZIP, orden y opciones. Si no se puede, no pasa nada."""
+              ruta = _ruta_ajustes()
+              if not ruta:
+                  return
+              try:
+                  os.makedirs(os.path.dirname(ruta), exist_ok=True)
+                  temporal = ruta + ".tmp"
+                  with open(temporal, "w", encoding="utf-8") as f:
+                      json.dump(ajustes, f, ensure_ascii=False)
+                  os.replace(temporal, ruta)
+              except (OSError, ValueError, TypeError):
+                  pass
           EOF_APP
           cat > app/main.py <<'EOF_APP'
-          """App móvil: convierte imágenes a JPG, las numera (1.jpg, 2.jpg...) y las guarda en un ZIP."""
+          """TestigosDeAdo: convierte las páginas de un capítulo a JPG, las numera y las guarda o comparte en un ZIP."""
           import asyncio
           import os
           from datetime import datetime
@@ -118,10 +283,38 @@ jobs:
 
           import convertidor as cv
 
+          try:
+              import marca        # imágenes de la marca: las crea la compilación a partir del banner
+          except Exception:
+              marca = None        # sin banner la app funciona igual, solo con los colores
+
+          # Paleta tomada del banner del grupo
+          FONDO = "#0B0522"            # violeta casi negro
+          SUPERFICIE = "#1A0D40"       # tarjetas
+          VIOLETA = "#6C27A2"          # brillos violeta
+          VIOLETA_BORDE = "#5B2B9C"
+          LAVANDA = "#C2ABDA"          # color del texto del banner
+          BLANCO = "#F4EEFF"
+          MUTED = "#A08BC4"            # textos secundarios
+          MAGENTA = "#DA0FC9"          # el magenta de «Ado»
+          MAGENTA_CLARO = "#FF4FE3"    # para texto pequeño sobre fondo oscuro
+
           ORDENES = [
               (cv.ORDEN_SUBIDA, "Como las agregué (puedo moverlas)"),
               (cv.VIEJO_A_NUEVO, "De la más antigua a la más reciente"),
               (cv.NUEVO_A_VIEJO, "De la más reciente a la más antigua"),
+              (cv.POR_NOMBRE, "Por nombre del archivo (1, 2, 10…)"),
+          ]
+          ORDEN_CORTO = {
+              cv.ORDEN_SUBIDA: "como las agregué",
+              cv.VIEJO_A_NUEVO: "antigua → reciente",
+              cv.NUEVO_A_VIEJO: "reciente → antigua",
+              cv.POR_NOMBRE: "por nombre",
+          }
+          CALIDADES = [
+              ("original", "Original (los JPG no se tocan)"),
+              ("equilibrada", "Equilibrada (1600 px, calidad 85)"),
+              ("ligera", "Ligera (1200 px, calidad 75)"),
           ]
 
 
@@ -130,20 +323,96 @@ jobs:
               return datetime.fromtimestamp(f).strftime("%d/%m/%Y %H:%M") if f else "sin fecha"
 
 
-          def main(page: ft.Page):
-              page.title = "Imágenes a JPG"
-              page.theme = ft.Theme(color_scheme_seed=ft.Colors.TEAL)
+          def situacion_compartir(resultado):
+              """Qué pasó al compartir: 'ok', 'cancelado' o 'incierto' (el teléfono no lo informa)."""
+              texto = str(getattr(resultado, "status", resultado)).lower()
+              if "success" in texto:
+                  return "ok"
+              if "dismiss" in texto:
+                  return "cancelado"
+              return "incierto"
 
+
+          def crear_tema():
+              """Tema oscuro con los colores de la marca. Si esta versión de Flet no lo admite, usa solo el magenta."""
+              try:
+                  return ft.Theme(
+                      color_scheme=ft.ColorScheme(
+                          primary=MAGENTA,
+                          on_primary="#FFFFFF",
+                          primary_container=VIOLETA,
+                          on_primary_container=BLANCO,
+                          secondary=VIOLETA,
+                          on_secondary="#FFFFFF",
+                          secondary_container="#3A1F7A",
+                          on_secondary_container=BLANCO,
+                          surface=SUPERFICIE,
+                          on_surface=BLANCO,
+                          on_surface_variant=LAVANDA,
+                          outline=VIOLETA_BORDE,
+                          error="#FF5C8A",
+                          on_error="#FFFFFF",
+                      )
+                  )
+              except Exception:
+                  return ft.Theme(color_scheme_seed=MAGENTA)
+
+
+          def tarjeta(contenido):
+              """Fila con fondo de tarjeta y esquinas redondeadas."""
+              try:
+                  return ft.Container(content=contenido, bgcolor=SUPERFICIE, border_radius=12, padding=6)
+              except Exception:
+                  return ft.Container(content=contenido, bgcolor=SUPERFICIE, padding=6)
+
+
+          def main(page: ft.Page):
+              page.title = "TestigosDeAdo"
+              page.theme_mode = ft.ThemeMode.DARK
+              page.bgcolor = FONDO
+              page.theme = crear_tema()
+              page.dark_theme = crear_tema()
+
+              imagen_cabecera = getattr(marca, "CABECERA", None)
+              imagen_arte = getattr(marca, "ARTE", None)
+              recordado = cv.cargar_ajustes()             # lo que la app guardó la vez anterior
               rutas = []                                  # en el orden en que se agregaron
-              ajustes = {"orden": cv.ORDEN_SUBIDA}
+              claves = {}                                 # ruta -> identificación del archivo
+              miniaturas = {}                             # identificación -> bytes de la miniatura
+              ajustes = {"orden": recordado["orden"], "calidad": recordado["calidad"]}
+              pendiente = {"confirmar": False, "ciclo": 0}   # para el botón «Quitar todas»
+              trabajo = {"miniaturas": False}
+              tareas = set()
               selector = ft.FilePicker()
               page.services.append(selector)
 
-              titulo_lista = ft.Text(weight=ft.FontWeight.BOLD)
-              lista = ft.ListView(expand=True, spacing=2)
-              nombre_zip = ft.TextField(label="Nombre del ZIP (1, 2, 3...)", value="1")
+              def guardar(e=None):
+                  cv.guardar_ajustes({
+                      "zip": cv.limpiar_nombre(nombre_zip.value),
+                      "orden": ajustes["orden"],
+                      "vaciar": bool(vaciar_al_guardar.value),
+                      "ceros": bool(con_ceros.value),
+                      "calidad": ajustes["calidad"],
+                  })
+
+              titulo_lista = ft.Text(size=15, weight=ft.FontWeight.BOLD, color=BLANCO)
+              resumen = ft.Text(size=12, color=MUTED)
+              lista = ft.ListView(expand=True, spacing=6)
+              nombre_zip = ft.TextField(
+                  label="Nombre del ZIP (n.º de capítulo)", value=recordado["zip"], on_change=guardar
+              )
+              vaciar_al_guardar = ft.Switch(
+                  label="Vaciar la lista al terminar", value=recordado["vaciar"], on_change=guardar
+              )
+              con_ceros = ft.Switch(label="Números con ceros (001.jpg)", value=recordado["ceros"])
               espera = ft.ProgressRing(visible=False, width=20, height=20)
-              estado = ft.Text()
+              estado = ft.Text(size=13, color=LAVANDA)
+
+              def lanzar(corrutina):
+                  tarea = asyncio.create_task(corrutina)
+                  tareas.add(tarea)                       # guardar la referencia evita que se pierda
+                  tarea.add_done_callback(tareas.discard)
+                  return tarea
 
               def mover(i, paso):
                   j = i + paso
@@ -153,66 +422,200 @@ jobs:
 
               def quitar(ruta):
                   rutas.remove(ruta)
+                  if ruta not in rutas:
+                      claves.pop(ruta, None)
                   pintar()
+
+              def vaciar_lista():
+                  rutas.clear()
+                  claves.clear()
+                  miniaturas.clear()
+
+              def actualizar_boton_vaciar():
+                  if not rutas:
+                      pendiente["confirmar"] = False
+                  if pendiente["confirmar"]:
+                      boton_vaciar.content = f"¿Quitar las {len(rutas)}? Toca otra vez"
+                      boton_vaciar.icon = ft.Icons.DELETE_FOREVER
+                  else:
+                      boton_vaciar.content = "Quitar todas"
+                      boton_vaciar.icon = ft.Icons.DELETE_SWEEP
+                  boton_vaciar.disabled = not rutas
+
+              def miniatura_de(ruta):
+                  datos = miniaturas.get(claves.get(ruta))
+                  if datos:
+                      try:
+                          return ft.Image(src=datos, width=48, height=64)
+                      except Exception:
+                          pass                            # si falla, se muestra el ícono de siempre
+                  return ft.Container(width=48, height=64, content=ft.Icon(icon=ft.Icons.IMAGE, color=MUTED))
+
+              def cabecera():
+                  if imagen_cabecera:
+                      try:
+                          return ft.Image(src=imagen_cabecera, height=60)
+                      except Exception:
+                          pass
+                  return ft.Text("TestigosDeAdo", size=26, weight=ft.FontWeight.BOLD, color=MAGENTA_CLARO)
+
+              def pantalla_vacia():
+                  piezas = []
+                  if imagen_arte:
+                      try:
+                          piezas.append(ft.Image(src=imagen_arte, width=216, height=216))
+                      except Exception:
+                          pass
+                  piezas.append(
+                      ft.Text("¡Sigamos leyendo juntos!", size=18, weight=ft.FontWeight.BOLD, color=BLANCO)
+                  )
+                  piezas.append(
+                      ft.Text(
+                          "Toca «Agregar páginas» y elige las páginas del capítulo.",
+                          size=13,
+                          color=MUTED,
+                          text_align=ft.TextAlign.CENTER,
+                      )
+                  )
+                  return ft.Column(horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=10, controls=piezas)
 
               def pintar():
                   manual = ajustes["orden"] == cv.ORDEN_SUBIDA
-                  titulo_lista.value = f"Tus imágenes ({len(rutas)})"
+                  total = len(rutas)
+                  titulo_lista.value = f"Páginas del capítulo ({total})"
+                  resumen.value = (
+                      f"Orden: {ORDEN_CORTO[ajustes['orden']]} · Calidad: {ajustes['calidad']} · "
+                      f"Nombres: {'001.jpg' if con_ceros.value else '1.jpg'}…"
+                  )
                   lista.controls.clear()
                   if not rutas:
-                      lista.controls.append(
-                          ft.Text("Todavía no hay imágenes. Toca «Agregar imágenes» para empezar.")
-                      )
+                      lista.controls.append(pantalla_vacia())
                   for n, ruta in enumerate(cv.ordenar(rutas, ajustes["orden"]), start=1):
                       flechas = []
                       if manual:  # solo se pueden mover a mano en el orden "como las agregué"
                           flechas = [
                               ft.IconButton(
                                   icon=ft.Icons.ARROW_UPWARD,
+                                  icon_color=LAVANDA,
                                   tooltip="Subir",
                                   on_click=lambda e, i=n - 1: mover(i, -1),
                               ),
                               ft.IconButton(
                                   icon=ft.Icons.ARROW_DOWNWARD,
+                                  icon_color=LAVANDA,
                                   tooltip="Bajar",
                                   on_click=lambda e, i=n - 1: mover(i, 1),
                               ),
                           ]
                       lista.controls.append(
-                          ft.Row(
-                              vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                              controls=[
-                                  ft.Text(f"{n}.jpg", weight=ft.FontWeight.BOLD, width=64),
-                                  ft.Column(
-                                      expand=True,
-                                      spacing=0,
-                                      controls=[
-                                          ft.Text(
-                                              os.path.basename(ruta),
-                                              max_lines=1,
-                                              overflow=ft.TextOverflow.ELLIPSIS,
-                                          ),
-                                          ft.Text(fecha_texto(ruta), size=12, color=ft.Colors.OUTLINE),
-                                      ],
-                                  ),
-                                  *flechas,
-                                  ft.IconButton(
-                                      icon=ft.Icons.CLOSE,
-                                      tooltip="Quitar",
-                                      on_click=lambda e, r=ruta: quitar(r),
-                                  ),
-                              ],
+                          tarjeta(
+                              ft.Row(
+                                  vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                                  controls=[
+                                      miniatura_de(ruta),
+                                      ft.Column(
+                                          expand=True,
+                                          spacing=0,
+                                          controls=[
+                                              ft.Text(
+                                                  cv.nombre_imagen(n, total, bool(con_ceros.value)),
+                                                  weight=ft.FontWeight.BOLD,
+                                                  color=MAGENTA_CLARO,
+                                              ),
+                                              ft.Text(
+                                                  os.path.basename(ruta),
+                                                  max_lines=1,
+                                                  overflow=ft.TextOverflow.ELLIPSIS,
+                                                  color=BLANCO,
+                                              ),
+                                              ft.Text(fecha_texto(ruta), size=12, color=MUTED),
+                                          ],
+                                      ),
+                                      *flechas,
+                                      ft.IconButton(
+                                          icon=ft.Icons.CLOSE,
+                                          icon_color=LAVANDA,
+                                          tooltip="Quitar",
+                                          on_click=lambda e, r=ruta: quitar(r),
+                                      ),
+                                  ],
+                              )
                           )
                       )
+                  actualizar_boton_vaciar()
                   page.update()
+
+              async def preparar_miniaturas():
+                  """Crea las miniaturas de 6 en 6 sin bloquear la pantalla."""
+                  if trabajo["miniaturas"]:
+                      return
+                  trabajo["miniaturas"] = True
+                  try:
+                      while True:
+                          faltan = [
+                              (claves.setdefault(r, cv.clave_miniatura(r)), r)
+                              for r in dict.fromkeys(rutas)
+                          ]
+                          faltan = [(k, r) for k, r in faltan if k not in miniaturas]
+                          if not faltan:
+                              break
+                          miniaturas.update(await asyncio.to_thread(cv.crear_miniaturas, faltan[:6]))
+                          vigentes = set(claves.get(r) for r in rutas)
+                          for k in [k for k in miniaturas if k not in vigentes]:
+                              del miniaturas[k]
+                          pintar()
+                  except Exception:
+                      pass                                # las miniaturas son un extra: quedan los íconos
+                  finally:
+                      trabajo["miniaturas"] = False
 
               def cambiar_orden(e):
                   ajustes["orden"] = e.control.value
+                  guardar()
                   pintar()
+
+              def cambiar_calidad(e):
+                  ajustes["calidad"] = e.control.value
+                  guardar()
+                  pintar()
+
+              def cambiar_ceros(e):
+                  guardar()
+                  pintar()
+
+              def alternar_opciones(e):
+                  abierto = not panel_opciones.visible
+                  panel_opciones.visible = abierto
+                  lista.visible = not abierto
+                  boton_opciones.icon = ft.Icons.LIST if abierto else ft.Icons.TUNE
+                  boton_opciones.tooltip = "Ver lista" if abierto else "Opciones"
+                  page.update()
+
+              async def revertir_confirmacion(ciclo):
+                  await asyncio.sleep(4)
+                  if pendiente["confirmar"] and pendiente["ciclo"] == ciclo:
+                      pendiente["confirmar"] = False
+                      actualizar_boton_vaciar()
+                      page.update()
+
+              async def quitar_todas(e):
+                  if not rutas:
+                      return
+                  if pendiente["confirmar"]:                 # segundo toque: vaciar
+                      pendiente["confirmar"] = False
+                      vaciar_lista()
+                      estado.value = "Lista vacía. Agrega las páginas del siguiente capítulo."
+                      pintar()
+                      return
+                  pendiente["confirmar"] = True              # primer toque: pedir confirmación
+                  pendiente["ciclo"] += 1
+                  actualizar_boton_vaciar()
+                  page.update()
+                  lanzar(revertir_confirmacion(pendiente["ciclo"]))
 
               async def agregar(e):
                   elegidos = await selector.pick_files(
-                      dialog_title="Elige las imágenes",
+                      dialog_title="Elige las páginas",
                       allow_multiple=True,
                       file_type=ft.FilePickerFileType.CUSTOM,
                       allowed_extensions=cv.EXTENSIONES,
@@ -220,44 +623,163 @@ jobs:
                   for f in elegidos or []:
                       if f.path:
                           rutas.append(f.path)
+                          claves[f.path] = cv.clave_miniatura(f.path)
                   estado.value = ""
                   pintar()
+                  lanzar(preparar_miniaturas())
 
-              async def crear(e):
+              async def mostrar_progreso(progreso, total):
+                  while True:
+                      estado.value = f"Convirtiendo páginas… {progreso['n']}/{total}"
+                      page.update()
+                      await asyncio.sleep(0.4)
+
+              async def compartir_archivo(ruta_zip):
+                  compartidor = ft.Share()
+                  archivos = [ft.ShareFile.from_path(ruta_zip)]
+                  try:
+                      return await compartidor.share_files(archivos)
+                  except Exception:
+                      page.services.append(compartidor)      # por si en esta versión hay que registrarlo
+                      page.update()
+                      return await compartidor.share_files(archivos)
+
+              async def generar(modo):
                   if not rutas:
-                      estado.value = "Agrega al menos una imagen."
+                      estado.value = "Agrega al menos una página."
+                      page.update()
+                      return
+                  if modo == "compartir" and not (hasattr(ft, "Share") and hasattr(ft, "ShareFile")):
+                      estado.value = "Compartir no está disponible en esta versión. Usa «Guardar ZIP»."
                       page.update()
                       return
                   nombre = cv.limpiar_nombre(nombre_zip.value)
-                  boton_crear.disabled = True
+                  lote = list(rutas)
+                  opciones = {"calidad": ajustes["calidad"], "ceros": bool(con_ceros.value)}
+                  progreso = {"n": 0}
+                  for boton in (boton_guardar, boton_compartir, boton_vaciar):
+                      boton.disabled = True
                   espera.visible = True
-                  estado.value = "Convirtiendo imágenes…"
+                  estado.value = "Convirtiendo páginas…"
                   page.update()
                   try:
-                      datos = await asyncio.to_thread(cv.crear_zip, list(rutas), ajustes["orden"])
-                      estado.value = "Elige dónde guardar el ZIP…"
-                      page.update()
-                      destino = await selector.save_file(
-                          dialog_title="Guardar ZIP",
-                          file_name=f"{nombre}.zip",
-                          file_type=ft.FilePickerFileType.CUSTOM,
-                          allowed_extensions=["zip"],
-                          src_bytes=datos,
-                      )
-                      if destino:
-                          estado.value = f"Listo: {len(rutas)} imágenes guardadas en {nombre}.zip"
-                          nombre_zip.value = cv.siguiente_nombre(nombre)  # 1 -> 2 para el próximo
+                      vigilante = lanzar(mostrar_progreso(progreso, len(lote)))
+                      try:
+                          datos = await asyncio.to_thread(
+                              cv.crear_zip, lote, ajustes["orden"], opciones,
+                              lambda n, total: progreso.update(n=n),
+                          )
+                      finally:
+                          vigilante.cancel()
+                      if modo == "guardar":
+                          estado.value = "Elige dónde guardar el ZIP…"
+                          page.update()
+                          destino = await selector.save_file(
+                              dialog_title="Guardar ZIP",
+                              file_name=f"{nombre}.zip",
+                              file_type=ft.FilePickerFileType.CUSTOM,
+                              allowed_extensions=["zip"],
+                              src_bytes=datos,
+                          )
+                          hecho, verbo = bool(destino), "guardada"
+                          if not hecho:
+                              estado.value = "Guardado cancelado o sin confirmar: revisa la carpeta elegida."
                       else:
-                          estado.value = "Guardado cancelado o sin confirmar: revisa la carpeta elegida."
+                          estado.value = "Abriendo el menú de compartir…"
+                          page.update()
+                          ruta_zip = cv.escribir_zip_temporal(datos, f"{nombre}.zip")
+                          situacion = situacion_compartir(await compartir_archivo(ruta_zip))
+                          hecho, verbo = situacion == "ok", "compartida"
+                          if situacion == "cancelado":
+                              estado.value = "Compartir cancelado. La lista y el número siguen igual."
+                          elif situacion == "incierto":
+                              estado.value = (
+                                  "No pude confirmar si se envió. Si ya lo enviaste, toca «Quitar todas» "
+                                  "y cambia el número del ZIP."
+                              )
+                      if hecho:
+                          nombre_zip.value = cv.siguiente_nombre(nombre)  # 1 -> 2 para el próximo
+                          if vaciar_al_guardar.value:
+                              vaciar_lista()
+                              siguiente = "La lista quedó vacía: agrega el siguiente capítulo."
+                          else:
+                              siguiente = "Toca «Quitar todas» para el siguiente capítulo."
+                          plural = "s" if len(lote) != 1 else ""
+                          estado.value = (
+                              f"Listo: {len(lote)} página{plural} {verbo}{plural} en {nombre}.zip. {siguiente}"
+                          )
+                          guardar()
+                          pintar()
                   except Exception as error:
                       estado.value = str(error)
                   finally:
-                      boton_crear.disabled = False
+                      boton_guardar.disabled = False
+                      boton_compartir.disabled = False
                       espera.visible = False
+                      actualizar_boton_vaciar()
                       page.update()
 
-              boton_crear = ft.Button(
-                  content="Convertir y crear ZIP", icon=ft.Icons.ARCHIVE, on_click=crear
+              async def guardar_zip(e):
+                  await generar("guardar")
+
+              async def compartir_zip(e):
+                  await generar("compartir")
+
+              boton_agregar = ft.FilledButton(
+                  content="Agregar páginas",
+                  icon=ft.Icons.ADD_PHOTO_ALTERNATE,
+                  style=ft.ButtonStyle(bgcolor=VIOLETA, color="#FFFFFF"),
+                  on_click=agregar,
+              )
+              boton_opciones = ft.IconButton(
+                  icon=ft.Icons.TUNE, icon_color=MAGENTA_CLARO, tooltip="Opciones", on_click=alternar_opciones
+              )
+              boton_vaciar = ft.TextButton(
+                  content="Quitar todas", icon=ft.Icons.DELETE_SWEEP, disabled=True, on_click=quitar_todas
+              )
+              boton_guardar = ft.FilledButton(content="Guardar ZIP", icon=ft.Icons.ARCHIVE, on_click=guardar_zip)
+              boton_compartir = ft.OutlinedButton(content="Compartir", icon=ft.Icons.SHARE, on_click=compartir_zip)
+              con_ceros.on_change = cambiar_ceros
+
+              panel_opciones = ft.Column(
+                  visible=False,
+                  expand=True,
+                  scroll=ft.ScrollMode.AUTO,
+                  spacing=4,
+                  controls=[
+                      ft.Text("Numerar en este orden:", weight=ft.FontWeight.BOLD, color=MAGENTA_CLARO),
+                      ft.RadioGroup(
+                          value=ajustes["orden"],
+                          on_change=cambiar_orden,
+                          content=ft.Column(
+                              spacing=0,
+                              controls=[ft.Radio(value=v, label=t) for v, t in ORDENES],
+                          ),
+                      ),
+                      ft.Text("Calidad y tamaño de las páginas:", weight=ft.FontWeight.BOLD, color=MAGENTA_CLARO),
+                      ft.RadioGroup(
+                          value=ajustes["calidad"],
+                          on_change=cambiar_calidad,
+                          content=ft.Column(
+                              spacing=0,
+                              controls=[ft.Radio(value=v, label=t) for v, t in CALIDADES],
+                          ),
+                      ),
+                      ft.Text(
+                          "Equilibrada y Ligera vuelven a comprimir todas las páginas, también los JPG.",
+                          size=12,
+                          color=MUTED,
+                      ),
+                      con_ceros,
+                      vaciar_al_guardar,
+                      ft.Text("TestigosDeAdo", weight=ft.FontWeight.BOLD, color=BLANCO),
+                      ft.Text(
+                          "Un grupo de uploader de manga comprometido con la comunidad en español. "
+                          "¡Sigamos leyendo juntos!",
+                          size=12,
+                          color=MUTED,
+                      ),
+                  ],
               )
 
               page.add(
@@ -265,25 +787,23 @@ jobs:
                       expand=True,
                       content=ft.Column(
                           expand=True,
+                          spacing=6,
                           controls=[
-                              ft.Button(
-                                  content="Agregar imágenes",
-                                  icon=ft.Icons.ADD_PHOTO_ALTERNATE,
-                                  on_click=agregar,
+                              ft.Row(
+                                  vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                                  controls=[ft.Container(content=cabecera(), expand=True), boton_opciones],
                               ),
-                              ft.Text("Numerar (1.jpg, 2.jpg…) en este orden:", weight=ft.FontWeight.BOLD),
-                              ft.RadioGroup(
-                                  value=ajustes["orden"],
-                                  on_change=cambiar_orden,
-                                  content=ft.Column(
-                                      spacing=0,
-                                      controls=[ft.Radio(value=v, label=t) for v, t in ORDENES],
-                                  ),
+                              resumen,
+                              ft.Row(wrap=True, spacing=8, controls=[boton_agregar]),
+                              panel_opciones,
+                              ft.Row(
+                                  alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                                  vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                                  controls=[titulo_lista, boton_vaciar],
                               ),
-                              titulo_lista,
                               lista,
                               nombre_zip,
-                              ft.Row([boton_crear, espera]),
+                              ft.Row(wrap=True, spacing=8, controls=[boton_guardar, boton_compartir, espera]),
                               estado,
                           ],
                       ),
@@ -296,6 +816,192 @@ jobs:
               ft.run(main)
           EOF_APP
 
+      - name: Escribir la llave de firma
+        run: |
+          base64 -d > app/firma.jks <<'EOF_LLAVE'
+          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
+          EOF_LLAVE
+
+      - name: Escribir el creador de imagenes de marca
+        run: |
+          cat > crear_marca.py <<'EOF_MARCA'
+          """Crea las imágenes de marca de la app a partir del banner del grupo.
+
+          Se ejecuta al compilar: busca el banner (una imagen en la raíz del repositorio) y genera
+          el ícono, la pantalla de inicio, el encabezado y la ilustración. Si no hay banner, la app
+          funciona igual, solo con los colores de la marca.
+
+          Uso: python3 crear_marca.py [carpeta_del_banner] [carpeta_de_la_app]
+          """
+          import base64
+          import io
+          import os
+          import sys
+
+          from PIL import Image, ImageDraw, ImageFilter, ImageOps
+
+          FONDO = (11, 5, 34)            # #0B0522, violeta casi negro del banner
+          MAGENTA = (218, 15, 201)       # #DA0FC9, el magenta de «Ado»
+          LANCZOS = getattr(Image, "Resampling", Image).LANCZOS
+
+          # Zonas del banner, como fracción de su tamaño (el banner original mide 1024 x 1536)
+          ROSTROS = (200 / 1024, 125 / 1536, 805 / 1024, 730 / 1536)     # las dos protagonistas
+          ROTULO = (70 / 1024, 735 / 1536, 985 / 1024, 995 / 1536)       # «TestigosDeAdo» con sus coronas
+
+
+          def buscar_banner(carpeta):
+              """La imagen más grande (mejor si es vertical) que haya en la carpeta."""
+              mejores = []
+              for nombre in os.listdir(carpeta):
+                  if nombre.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+                      ruta = os.path.join(carpeta, nombre)
+                      try:
+                          with Image.open(ruta) as im:
+                              ancho, alto = im.size
+                      except Exception:
+                          continue
+                      mejores.append((alto > ancho, ancho * alto, ruta))
+              return max(mejores)[2] if mejores else None
+
+
+          def recortar(im, zona):
+              ancho, alto = im.size
+              x0, y0, x1, y1 = zona
+              return im.crop((round(x0 * ancho), round(y0 * alto), round(x1 * ancho), round(y1 * alto)))
+
+
+          def difuminar_bordes(im, margen):
+              """Pega la imagen sobre el color de fondo con los bordes difuminados (sin cortes duros)."""
+              mascara = Image.new("L", im.size, 0)
+              ImageDraw.Draw(mascara).rectangle((margen, margen, im.width - margen, im.height - margen), fill=255)
+              mascara = mascara.filter(ImageFilter.GaussianBlur(margen / 2))
+              lienzo = Image.new("RGB", im.size, FONDO)
+              lienzo.paste(im, mask=mascara)
+              return lienzo, mascara
+
+
+          def tarjeta(im, lado, radio, borde):
+              """Cuadrado con esquinas redondeadas y borde magenta, sobre el color de fondo."""
+              k = 4                                              # se dibuja en grande y se reduce: bordes suaves
+              grande = lado * k
+              forma = Image.new("L", (grande, grande), 0)
+              ImageDraw.Draw(forma).rounded_rectangle((0, 0, grande - 1, grande - 1), radius=radio * k, fill=255)
+              anillo = Image.new("L", (grande, grande), 0)
+              ImageDraw.Draw(anillo).rounded_rectangle((0, 0, grande - 1, grande - 1), radius=radio * k, outline=255, width=borde * k)
+              forma, anillo = forma.resize((lado, lado), LANCZOS), anillo.resize((lado, lado), LANCZOS)
+              lienzo = Image.new("RGB", (lado, lado), FONDO)
+              lienzo.paste(ImageOps.fit(im, (lado, lado), LANCZOS), mask=forma)
+              lienzo.paste(Image.new("RGB", (lado, lado), MAGENTA), mask=anillo)
+              return lienzo
+
+
+          def jpg(im, calidad):
+              salida = io.BytesIO()
+              im.save(salida, "JPEG", quality=calidad, optimize=True)
+              return salida.getvalue()
+
+
+          def crear_imagenes(banner):
+              """Devuelve (icono, splash, cabecera_jpg, arte_jpg)."""
+              original = Image.open(banner).convert("RGB")
+              rostros = ImageOps.fit(recortar(original, ROSTROS), (1024, 1024), LANCZOS)
+              rotulo = recortar(original, ROTULO)
+
+              # Ícono 1024x1024: tarjeta con las protagonistas, con margen para las máscaras de Android
+              lienzo = Image.new("RGB", (1024, 1024), FONDO)
+              lienzo.paste(tarjeta(rostros, 760, 120, 10), (132, 160))
+              icono = lienzo
+
+              # Encabezado: el rótulo con los bordes fundidos en el fondo de la app
+              cab_ancho = 640
+              cab = rotulo.resize((cab_ancho, round(rotulo.height * cab_ancho / rotulo.width)), LANCZOS)
+              cabecera, mascara = difuminar_bordes(cab, 18)
+
+              # Pantalla de inicio: el mismo rótulo, con transparencia en los bordes
+              spl = rotulo.resize((720, round(rotulo.height * 720 / rotulo.width)), LANCZOS)
+              _, masc = difuminar_bordes(spl, 22)
+              splash = spl.convert("RGBA")
+              splash.putalpha(masc)
+
+              # Ilustración de bienvenida: tarjeta redondeada con borde magenta
+              arte = tarjeta(rostros, 448, 56, 4)
+              return icono, splash, jpg(cabecera, 80), jpg(arte, 80)
+
+
+          def escribir_marca(ruta, cabecera=None, arte=None):
+              """Guarda las imágenes dentro de un módulo de Python (así la app las lee sin depender de rutas)."""
+              with open(ruta, "w", encoding="utf-8") as f:
+                  f.write('"""Imágenes de la marca (se generan al compilar a partir del banner)."""\nimport base64\n\n')
+                  for nombre, datos in (("CABECERA", cabecera), ("ARTE", arte)):
+                      if datos:
+                          texto = base64.b64encode(datos).decode("ascii")
+                          trozos = [texto[i:i + 100] for i in range(0, len(texto), 100)]
+                          f.write(f"{nombre} = base64.b64decode(\n" + "\n".join(f'    "{t}"' for t in trozos) + "\n)\n")
+                      else:
+                          f.write(f"{nombre} = None\n")
+
+
+          def main(carpeta_banner=".", carpeta_app="app"):
+              assets = os.path.join(carpeta_app, "assets")
+              os.makedirs(carpeta_app, exist_ok=True)
+              cabecera = arte = None
+              banner = buscar_banner(carpeta_banner)
+              if banner:
+                  try:
+                      icono, splash, cabecera, arte = crear_imagenes(banner)
+                      os.makedirs(assets, exist_ok=True)
+                      icono.save(os.path.join(assets, "icon.png"))
+                      splash.save(os.path.join(assets, "splash.png"))
+                      print(f"Imágenes de marca creadas a partir de {os.path.basename(banner)}")
+                  except Exception as error:
+                      cabecera = arte = None
+                      print(f"No pude crear las imágenes de marca: {error}")
+              else:
+                  print("No hay banner en el repositorio: la app usará solo los colores de la marca.")
+              escribir_marca(os.path.join(carpeta_app, "marca.py"), cabecera, arte)
+
+
+          if __name__ == "__main__":
+              main(*sys.argv[1:3])
+          EOF_MARCA
+
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
@@ -305,15 +1011,22 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Instalar Flet
-        run: pip install "flet-cli>=1.0,<2"
+      - name: Instalar Flet y Pillow
+        run: pip install "flet-cli>=1.0,<2" pillow
+
+      - name: Crear las imagenes de marca
+        run: python3 crear_marca.py . app || echo "No se pudieron crear las imagenes de marca"
 
       - name: Compilar el APK
         working-directory: app
         env:
           FLET_CLI_NO_RICH_OUTPUT: "1"
           PYTHONUTF8: "1"
-        run: flet build apk --yes -v
+          FLET_ANDROID_SIGNING_KEY_STORE: ${{ github.workspace }}/app/firma.jks
+          FLET_ANDROID_SIGNING_KEY_ALIAS: "upload"
+          FLET_ANDROID_SIGNING_KEY_STORE_PASSWORD: "4OFh06wRGLlUCdLqntDWYlHrfwwr"
+          FLET_ANDROID_SIGNING_KEY_PASSWORD: "4OFh06wRGLlUCdLqntDWYlHrfwwr"
+        run: flet build apk --yes -v --build-number ${{ github.run_number }}
 
       - name: Publicar el APK
         env:
